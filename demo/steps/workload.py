@@ -47,7 +47,7 @@ _BEDROCK_SCRIPT: str = textwrap.dedent("""\
         sys.exit(1)
 
     body = json.dumps({
-        "modelId": "amazon.nova-micro-v1:0",
+        "modelId": "us.amazon.nova-micro-v1:0",
         "messages": [{"role": "user", "content": [{"text": "Respond with exactly: Hello from Bedrock"}]}],
         "inferenceConfig": {"maxTokens": 64, "temperature": 0.0},
     }).encode()
@@ -61,7 +61,7 @@ _BEDROCK_SCRIPT: str = textwrap.dedent("""\
     # Absolute-form URL tells the proxy this is a forward request, not a tunnel.
     conn.request(
         "POST",
-        f"http://{bedrock_host}/model/amazon.nova-micro-v1:0/converse",
+        f"http://{bedrock_host}/model/us.amazon.nova-micro-v1:0/converse",
         body=body,
         headers={
             "Host": bedrock_host,
@@ -166,6 +166,10 @@ def _step_bedrock_invocation(ctx: DemoContext) -> dict[str, Any]:
         timeout_seconds=30,
         env=env,
     )
+    exit_code = result.get("field_1", -1) if isinstance(result, dict) else -1
+    if exit_code != 0:
+        stderr = result.get("field_3", "") if isinstance(result, dict) else str(result)
+        raise AssertionError(f"Bedrock script exited {exit_code}: {stderr}")
     return {"bedrock_output": result}
 
 

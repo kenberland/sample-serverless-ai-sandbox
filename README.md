@@ -234,6 +234,7 @@ Image URI: ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/sandbox-egress-proxy:lates
 
 ```bash
 npx cdk deploy --all \
+  -c region=us-east-1 \
   -c imageVersion=IMAGE_ARN \
   -c proxyImageUri=IMAGE_URI \
   --require-approval never
@@ -245,7 +246,7 @@ npx cdk deploy --all \
 
 Replace `IMAGE_ARN` and `IMAGE_URI` with the values from steps 2 and 3.
 
-Deployment takes 5-10 minutes. The API Gateway URL is printed in the outputs:
+Deployment takes 5-10 minutes. The API Gateway URL is an output of the `ControlPlaneStack`.
 ```
 ControlPlaneStack.ApiUrl = https://XXXXXXXXXX.execute-api.us-east-1.amazonaws.com
 ```
@@ -279,11 +280,13 @@ Without this step, sessions use ephemeral `/tmp` only (still fully functional).
 
 ### 6. Verify your deployment
 
+The `egress-endpoint` is an output of the `EgressStack`.
+
 ```bash
 uv run python -m demo \
   --api-url https://XXXXXXXXXX.execute-api.us-east-1.amazonaws.com \
   --region us-east-1 \
-  --egress-endpoint XXXXXXXXXX.elb.us-east-1.amazonaws.com
+  --egress-endpoint Egress-Proxy-XXXXXXXXXXX-XXXXXXXXXXXXXX.elb.us-west-2.amazonaws.com
 ```
 
 If you enabled persistent storage (step 5), add `--persistence` to also verify the

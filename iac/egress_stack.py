@@ -465,12 +465,20 @@ class EgressStack(cdk.Stack):
 
                 ],
                 resources=[
+                    # Cross-region inference profiles (e.g. us.amazon.nova-micro-v1:0) need
+                    # the profile itself plus the model in every Region the profile routes to.
                     self.format_arn(
                         service="bedrock",
+                        resource="inference-profile",
+                        resource_name="*",
+                    ),
+                    self.format_arn(
+                        service="bedrock",
+                        region="*",
                         account="",
                         resource="foundation-model",
                         resource_name="*",
-                    )
+                    ),
                 ],
             )
         )
