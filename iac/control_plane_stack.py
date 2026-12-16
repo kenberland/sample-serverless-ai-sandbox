@@ -146,6 +146,12 @@ class ControlPlaneStack(cdk.Stack):
         self.api_handler = self._api_handler()
         self.task_function = self._task_function()
         self.http_api = self._http_api()
+        cdk.CfnOutput(
+            self,
+            "ApiUrl",
+            value=self.http_api.attr_api_endpoint,
+            description="Control_Plane HTTP API endpoint ($default stage)",
+        )
         self.api_integration = self._api_integration()
 
         # PCSR Finding 3: derive authorization from deployment profile.

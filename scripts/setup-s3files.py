@@ -21,6 +21,8 @@ import boto3
 def main() -> None:
     parser = argparse.ArgumentParser(description="Set up S3 Files for persistent workspaces")
     parser.add_argument("--region", required=True, help="AWS region")
+    parser.add_argument("--file-system-id", help="Reuse this existing S3 Files file system instead of creating one")
+    parser.add_argument("--mount-target-sg-id", help="Reuse this existing NFS mount target security group instead of creating one")
     args = parser.parse_args()
 
     region = args.region
@@ -117,33 +119,43 @@ def main() -> None:
     print(f"  Connector SG: {connector_sg_id or '(not found, using VPC default)'}")
 
     # 4. Create NFS security group
-    print("Creating NFS mount target security group...")
-    try:
-        sg_resp = ec2.create_security_group(
-            GroupName=f"s3files-mount-targets-{int(time.time())}",
-            Description="Allow NFS 2049 from connector SG for S3 Files",
-            VpcId=vpc_id,
-        )
-        mt_sg_id = sg_resp["GroupId"]
-        # Allow NFS from any source in the VPC (the connector SG may change)
-        ec2.authorize_security_group_ingress(
-            GroupId=mt_sg_id,
-            IpPermissions=[{
-                "IpProtocol": "tcp",
-                "FromPort": 2049,
-                "ToPort": 2049,
-                "IpRanges": [{"CidrIp": "10.0.0.0/16", "Description": "NFS from VPC"}],
-            }],
-        )
-        print(f"  Created SG: {mt_sg_id}")
-    except Exception as e:
-        print(f"  SG creation failed: {e}. Using first VPC SG.")
-        mt_sg_id = connector_sg_id or sgs[0]["GroupId"]
+    if args.mount_target_sg_id:
+        mt_sg_id = args.mount_target_sg_id
+        print(f"Using existing NFS mount target security group: {mt_sg_id}")
+    else:
+        print("Creating NFS mount target security group...")
+        try:
+            sg_resp = ec2.create_security_group(
+                GroupName=f"s3files-mount-targets-{int(time.time())}",
+                Description="Allow NFS 2049 from connector SG for S3 Files",
+                VpcId=vpc_id,
+            )
+            mt_sg_id = sg_resp["GroupId"]
+            # Allow NFS from any source in the VPC (the connector SG may change)
+            ec2.authorize_security_group_ingress(
+                GroupId=mt_sg_id,
+                IpPermissions=[{
+                    "IpProtocol": "tcp",
+                    "FromPort": 2049,
+                    "ToPort": 2049,
+                    "IpRanges": [{"CidrIp": "10.0.0.0/16", "Description": "NFS from VPC"}],
+                }],
+            )
+            print(f"  Created SG: {mt_sg_id}")
+        except Exception as e:
+            print(f"  SG creation failed: {e}. Using first VPC SG.")
+            mt_sg_id = connector_sg_id or sgs[0]["GroupId"]
 
     # 5. Create S3 Files service role
+    # Policy from https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-files-prereq-policies.html
+    # The bucket is SSE-KMS (StateStack ArtifactKey), so the role needs KMS via S3, which
+    # AmazonS3FullAccess does not grant. The role is account-wide and shared across regions,
+    # so each bucket gets its own inline policy.
     print("Creating S3 Files service role...")
     iam = boto3.client("iam")
     role_name = "S3FilesServiceRole"
+    account = boto3.client("sts").get_caller_identity()["Account"]
+    role_arn = f"arn:aws:iam::{account}:role/{role_name}"
     try:
         iam.create_role(
             RoleName=role_name,
@@ -153,60 +165,140 @@ def main() -> None:
             }),
             Description="S3 Files sync role",
         )
-            # WARNING: AmazonS3FullAccess is overly broad for production.
-            # Replace with a scoped policy granting only s3:GetObject, s3:PutObject,
-            # s3:DeleteObject, s3:ListBucket on the specific artifact bucket ARN.
-        iam.attach_role_policy(RoleName=role_name, PolicyArn="arn:aws:iam::aws:policy/AmazonS3FullAccess")
         print(f"  Created role: {role_name}")
     except iam.exceptions.EntityAlreadyExistsException:
         print(f"  Role exists: {role_name}")
-    try:
-        att = iam.list_attached_role_policies(RoleName=role_name)
-        arns = [p["PolicyArn"] for p in att.get("AttachedPolicies", [])]
-        if "arn:aws:iam::aws:policy/AmazonS3FullAccess" not in arns:
-            # WARNING: AmazonS3FullAccess is overly broad for production.
-            # Replace with a scoped policy granting only s3:GetObject, s3:PutObject,
-            # s3:DeleteObject, s3:ListBucket on the specific artifact bucket ARN.
-            iam.attach_role_policy(RoleName=role_name, PolicyArn="arn:aws:iam::aws:policy/AmazonS3FullAccess")
-            print(f"  Attached AmazonS3FullAccess")
-        else:
-            print("  Policy already attached")
-    except Exception as pe:
-        print(f"  WARNING: policy check: {pe}")
 
-    account = boto3.client("sts").get_caller_identity()["Account"]
-    role_arn = f"arn:aws:iam::{account}:role/{role_name}"
+    sync_policy_name = f"S3FilesSync-{bucket_name}"
+    sync_policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "S3BucketPermissions",
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+                "Resource": f"arn:aws:s3:::{bucket_name}",
+                "Condition": {"StringEquals": {"aws:ResourceAccount": account}},
+            },
+            {
+                "Sid": "S3ObjectPermissions",
+                "Effect": "Allow",
+                "Action": [
+                    "s3:AbortMultipartUpload",
+                    "s3:DeleteObject*",
+                    "s3:GetObject*",
+                    "s3:List*",
+                    "s3:PutObject*",
+                ],
+                "Resource": f"arn:aws:s3:::{bucket_name}/*",
+                "Condition": {"StringEquals": {"aws:ResourceAccount": account}},
+            },
+            {
+                "Sid": "UseKmsKeyWithS3Files",
+                "Effect": "Allow",
+                "Action": [
+                    "kms:GenerateDataKey",
+                    "kms:Encrypt",
+                    "kms:Decrypt",
+                    "kms:ReEncryptFrom",
+                    "kms:ReEncryptTo",
+                ],
+                "Condition": {
+                    "StringLike": {
+                        "kms:ViaService": f"s3.{region}.amazonaws.com",
+                        "kms:EncryptionContext:aws:s3:arn": [
+                            f"arn:aws:s3:::{bucket_name}",
+                            f"arn:aws:s3:::{bucket_name}/*",
+                        ],
+                    }
+                },
+                "Resource": f"arn:aws:kms:{region}:{account}:*",
+            },
+            {
+                "Sid": "EventBridgeManage",
+                "Effect": "Allow",
+                "Action": [
+                    "events:DeleteRule",
+                    "events:DisableRule",
+                    "events:EnableRule",
+                    "events:PutRule",
+                    "events:PutTargets",
+                    "events:RemoveTargets",
+                ],
+                "Condition": {"StringEquals": {"events:ManagedBy": "elasticfilesystem.amazonaws.com"}},
+                "Resource": ["arn:aws:events:*:*:rule/DO-NOT-DELETE-S3-Files*"],
+            },
+            {
+                "Sid": "EventBridgeRead",
+                "Effect": "Allow",
+                "Action": [
+                    "events:DescribeRule",
+                    "events:ListRuleNamesByTarget",
+                    "events:ListRules",
+                    "events:ListTargetsByRule",
+                ],
+                "Resource": ["arn:aws:events:*:*:rule/*"],
+            },
+        ],
+    }
+    iam.put_role_policy(
+        RoleName=role_name,
+        PolicyName=sync_policy_name,
+        PolicyDocument=json.dumps(sync_policy),
+    )
+    print(f"  Put inline policy: {sync_policy_name}")
+
+    full_access_arn = "arn:aws:iam::aws:policy/AmazonS3FullAccess"
+    attached = iam.list_attached_role_policies(RoleName=role_name)["AttachedPolicies"]
+    if any(p["PolicyArn"] == full_access_arn for p in attached):
+        iam.detach_role_policy(RoleName=role_name, PolicyArn=full_access_arn)
+        print("  Detached AmazonS3FullAccess")
+
+    # IAM changes are eventually consistent; a file system created against a role whose
+    # policy has not propagated goes straight to 'error'.
+    print("  Waiting 15 s for IAM propagation...", flush=True)
+    time.sleep(15)  # nosemgrep: arbitrary-sleep — IAM eventual consistency
 
     # 6. Create file system
-    print("Creating S3 Files file system...")
-    try:
-        fs = s3files.create_file_system(
-            bucket=bucket_arn,
-            prefix="workspaces/",
-            roleArn=role_arn,
-            acceptBucketWarning=True,
-        )
-        fs_id = fs["fileSystemId"]
-        print(f"  File system: {fs_id}")
-    except Exception as e:
-        if "already exists" in str(e).lower() or "FileSystemAlreadyExists" in str(e):
-            # List existing
-            existing = s3files.list_file_systems()
-            fs_id = existing["fileSystems"][0]["fileSystemId"]
-            print(f"  Existing file system: {fs_id}")
-        else:
-            raise
+    if args.file_system_id:
+        fs_id = args.file_system_id
+        print(f"Using existing S3 Files file system: {fs_id}")
+    else:
+        print("Creating S3 Files file system...")
+        try:
+            fs = s3files.create_file_system(
+                bucket=bucket_arn,
+                prefix="workspaces/",
+                roleArn=role_arn,
+                acceptBucketWarning=True,
+            )
+            fs_id = fs["fileSystemId"]
+            print(f"  File system: {fs_id}")
+        except Exception as e:
+            if "already exists" in str(e).lower() or "FileSystemAlreadyExists" in str(e):
+                # List existing
+                existing = s3files.list_file_systems()
+                fs_id = existing["fileSystems"][0]["fileSystemId"]
+                print(f"  Existing file system: {fs_id}")
+            else:
+                raise
 
     # Wait for filesystem to be available
-    print("  Waiting for file system...")
-    for _attempt in range(24):  # 2 min max
-        try:
-            fs_info = s3files.get_file_system(fileSystemId=fs_id)
-            if fs_info.get("status") == "available":
-                break
-        except Exception:  # nosec B110 — idempotent setup; pre-existing resources are expected
-            pass
-        time.sleep(5)  # nosemgrep: arbitrary-sleep — polling loop by design  # nosemgrep: arbitrary-sleep
+    print("  Waiting for file system...", flush=True)
+    fs_status = None
+    for _attempt in range(120):  # 10 min max
+        fs_info = s3files.get_file_system(fileSystemId=fs_id)
+        fs_status = fs_info.get("status")
+        if fs_status == "available":
+            break
+        if fs_status == "error":
+            print(f"ERROR: file system {fs_id} failed: {fs_info.get('statusMessage')}", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(5)  # nosemgrep: arbitrary-sleep — polling loop by design
+    if fs_status != "available":
+        print(f"ERROR: file system {fs_id} still '{fs_status}' after 10 min", file=sys.stderr)
+        sys.exit(1)
+    print(f"  File system {fs_id} available", flush=True)
 
     # 7. Create mount targets
     print("Creating mount targets...")
